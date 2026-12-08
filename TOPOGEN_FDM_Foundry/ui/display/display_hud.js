@@ -18,6 +18,7 @@ import {
     zoomToBox,
     modelBoxToWorld,
     setArctic,
+    setPhotoMode,
     setGizmoMode,
     selectCurve,
     deselect,
@@ -356,6 +357,9 @@ export function switchTab(targetId) {
             zoomToBox(modelBoxToWorld(appState.modelBox));
         }
     }
+    if (appState.photoOn) {
+        setPhotoMode(true);
+    }
 }
 
 export function setSidebarCompactMode(isCompact) {
@@ -512,6 +516,21 @@ export function initDisplayHud() {
     if (btnZoom) btnZoom.addEventListener('click', () => zoomToBox(modelBoxToWorld(appState.modelBox)));
     const btnArctic = $('btn-arctic');
     if (btnArctic) btnArctic.addEventListener('click', () => setArctic(!appState.arcticOn));
+    const btnPhoto = $('btn-photo');
+    if (btnPhoto) btnPhoto.addEventListener('click', () => setPhotoMode(!appState.photoOn));
+    $$('.photo-mat-btn').forEach(btn => {
+        btn.addEventListener('click', () => setPhotoMode(true, { preset: btn.dataset.photoMat }));
+    });
+    $$('.photo-swatch').forEach(btn => {
+        btn.addEventListener('click', () => setPhotoMode(true, { colorHex: btn.dataset.photoColor }));
+    });
+    const chkPhotoLayerLines = $('chk-photo-layer-lines');
+    if (chkPhotoLayerLines) {
+        chkPhotoLayerLines.addEventListener('change', (e) => {
+            setPhotoMode(appState.photoOn, { layerLines: e.target.checked });
+        });
+    }
+    actions.setPhotoMode = setPhotoMode;
     const btnWireframe = $('btn-wireframe');
     if (btnWireframe) {
         btnWireframe.addEventListener('click', () => {
@@ -544,6 +563,7 @@ export function initDisplayHud() {
             if (appState.lastSolidData && actions.renderTubularMesh) {
                 actions.renderTubularMesh(appState.lastSolidData);
             }
+            if (typeof actions.refresh3dpDisplay === 'function') actions.refresh3dpDisplay();
             if (actions.draw) actions.draw();
         });
     }

@@ -24,6 +24,7 @@ import { appState, actions, $, setTxt, downloadBlob } from '../state/workbench_s
 import { viewport, clearGroup, zoomToBox, updateBoundingBox3D, requestRender, setBusy } from '../display/viewport_scene.js';
 import { showToast } from '../display/display_hud.js';
 import { emitProcessTelemetry } from '../display/telemetry_hud.js';
+import { createPhotoStudio, createPhotoMaterial, createBambuPEIMaterial } from '../display/photo_studio.js';
 
 const MM_TO_SCENE = 0.01; // 256 mm -> 2.56 scene units for crisp camera framing & OrbitControls
 const BED_HALF_X = P1S_SPEC.bedX * 0.5;
@@ -110,9 +111,17 @@ const state3dp = {
         profilesReady: false
     },
 
-    // Optimizer results
+    // Optimizer results & goal controls
+    optPreset: 'balanced', // 'balanced' | 'least_support' | 'target_time' | 'target_weight'
+    targetTimeHr: 6.0,
+    targetWeightG: 150,
+    maxCliValidate: 4,
     optResult: null, // { source, baseline, best, candidates, bestGcodeLayers }
-    selectedCandidateIdx: -1
+    selectedCandidateIdx: -1,
+    collapsedGroups: {
+        standard: false,
+        under6hr: false
+    }
 };
 
 let print3dpGroup = null;
@@ -295,11 +304,12 @@ export function mountTab3dp() {
             <div class="text-[9px] text-gray-400 leading-snug">
                 Strictly insulated from Tabs 1–7. Syncs a read-only clone of active geometry onto the 256×256×256 mm P1S bed.
             </div>
-            <div class="grid grid-cols-4 gap-1">
-                <button type="button" id="btn-dp3-sync" class="cad-btn primary text-[9px] py-1" title="Take a fresh read-only snapshot from active Topogen geometry">↻ Sync</button>
-                <button type="button" id="btn-dp3-fit-cam" class="cad-btn text-[9px] py-1" title="Frame the Bambu P1S build volume in 3D viewport">⌖ Fit Bed</button>
-                <button type="button" id="btn-dp3-export-stl" class="cad-btn cyan text-[9px] py-1" title="Download rescaled binary STL in mm for Bambu Studio">⬇ STL</button>
-                <button type="button" id="btn-dp3-export-3mf" class="cad-btn accent text-[9px] py-1" disabled title="Run Validate Bambu CLI first to generate a P1S .3mf">⬇ .3MF</button>
+            <div class="grid grid-cols-5 gap-1">
+                <button type="button" id="btn-dp3-sync" class="cad-btn primary text-[8.5px] py-1" title="Take a fresh read-only snapshot from active Topogen geometry">↻ Sync</button>
+                <button type="button" id="btn-dp3-fit-cam" class="cad-btn text-[8.5px] py-1" title="Frame the Bambu P1S build volume in 3D viewport">⌖ Fit Bed</button>
+                <button type="button" id="btn-dp3-export-stl" class="cad-btn cyan text-[8.5px] py-1" title="Download rescaled binary STL in mm for Bambu Studio">⬇ STL</button>
+                <button type="button" id="btn-dp3-export-3mf" class="cad-btn accent text-[8.5px] py-1" disabled title="Run Validate Bambu CLI first to generate a P1S .3mf">⬇ .3MF</button>
+                <button type="button" id="btn-dp3-export-gcode" class="cad-btn accent text-[8.5px] py-1" disabled title="Run Validate Bambu CLI first to generate P1S .gcode">⬇ GCODE</button>
             </div>
             <div class="flex items-center justify-between gap-2 text-[9px] text-gray-300 pt-0.5">
                 <label class="flex items-center gap-1 cursor-pointer">
@@ -563,28 +573,44 @@ export function mountTab3dp() {
         <div class="dp3-card">
             <div class="dp3-header">
                 <span class="dp3-title">3. Printability Optimizer</span>
-                <span id="dp3-opt-badge" class="dp3-badge">Idle</span>
+                <div class="flex items-center gap-1">
+                    <button type="button" id="btn-dp3-toggle-fold" class="cad-btn text-[8px] px-1.5 py-0" title="Fold or unfold all candidate groups">▾ Fold</button>
+                    <button type="button" id="btn-dp3-clear-opt" class="cad-btn text-[8px] px-1.5 py-0" title="Clear all loaded optimizer candidate sets">✕ Clear</button>
+                    <span id="dp3-opt-badge" class="dp3-badge">Idle</span>
+                </div>
+            </div>
+            <!-- Optimization Goal Presets -->
+            <div class="grid grid-cols-4 gap-1">
+                <button type="button" data-dp3-opt-preset="balanced" class="dp3-opt-preset-btn cad-btn seg-on text-[8px] py-0.5" title="Balanced P1S printability score">Balanced</button>
+                <button type="button" data-dp3-opt-preset="least_support" class="dp3-opt-preset-btn cad-btn text-[8px] py-0.5" title="Prioritize minimal or zero support material">Least Supp</button>
+                <button type="button" data-dp3-opt-preset="target_time" class="dp3-opt-preset-btn cad-btn text-[8px] py-0.5" title="Target print duration under Max Time (hr)">Target Time</button>
+                <button type="button" data-dp3-opt-preset="target_weight" class="dp3-opt-preset-btn cad-btn text-[8px] py-0.5" title="Target filament mass under Max Weight (g)">Target Wt</button>
+            </div>
+            <!-- Optimization Target Parameters -->
+            <div class="grid grid-cols-3 gap-1.5 text-[8.5px] text-gray-400">
+                <label class="flex flex-col gap-0.5">
+                    <span>Max Time (hr)</span>
+                    <input type="number" id="num-dp3-target-hr" min="1" max="24" step="0.5" value="6" class="border rounded px-1 py-0.5 text-[9.5px] font-mono">
+                </label>
+                <label class="flex flex-col gap-0.5">
+                    <span>Max Weight (g)</span>
+                    <input type="number" id="num-dp3-target-wt" min="20" max="1000" step="10" value="150" class="border rounded px-1 py-0.5 text-[9.5px] font-mono">
+                </label>
+                <label class="flex flex-col gap-0.5">
+                    <span>CLI Runs</span>
+                    <select id="sel-dp3-cli-runs" class="border rounded px-1 py-0.5 text-[9.5px] font-mono">
+                        <option value="2">2 runs</option>
+                        <option value="4" selected>4 runs</option>
+                        <option value="6">6 runs</option>
+                    </select>
+                </label>
             </div>
             <div class="grid grid-cols-2 gap-1">
-                <button type="button" id="btn-dp3-optimize" class="cad-btn primary text-[9px] py-1" title="Evaluate orientation, support &amp; path candidates via Bambu CLI (or local fallback)">✦ Optimize Paths</button>
+                <button type="button" id="btn-dp3-optimize" class="cad-btn primary text-[9px] py-1" title="Evaluate Standard (8) + Goal-Targeted (6) recipes via Bambu CLI using selected preset &amp; targets">✦ Optimize Paths</button>
                 <button type="button" id="btn-dp3-apply-best" class="cad-btn cyan text-[9px] py-1" disabled title="Apply winning orientation, settings &amp; validated toolpaths to 3D viewport">★ Apply Best Recipe</button>
             </div>
-            <div class="dp3-table-wrap">
-                <table class="dp3-table">
-                    <thead>
-                        <tr>
-                            <th>#</th>
-                            <th>Orient</th>
-                            <th>Support</th>
-                            <th>Supp%</th>
-                            <th>Time</th>
-                            <th>Score</th>
-                        </tr>
-                    </thead>
-                    <tbody id="dp3-opt-tbody">
-                        <tr><td colspan="6" class="text-center text-gray-400 py-2">Run optimizer to rank P1S recipes</td></tr>
-                    </tbody>
-                </table>
+            <div id="dp3-opt-groups" class="space-y-1.5">
+                <div class="text-center text-gray-400 text-[9px] py-2 border border-gray-800 rounded">Click Optimize Paths to generate Standard (8) + Goal-Targeted (6) candidate sets</div>
             </div>
             <div id="dp3-status-bar" class="dp3-status-bar">Ready. Click Sync or open Tab 8 with an active PQ / Elastica / WFC model.</div>
         </div>
@@ -946,10 +972,11 @@ function recomputeRescaleAndAnalysis({ clearToolpaths = true } = {}) {
 
     const rescaled = rescaleGeometryForP1S(state3dp.meshSnapshot, state3dp.dimParams, currentRescaleOpts());
     const analysis = analyzePrintability(rescaled, {
-        overhangAngleDeg: state3dp.overhangAngleDeg,
+        overhangAngleDeg: 90 - state3dp.overhangAngleDeg,
         wallThicknessMm: rescaled.rescaledParams.wallThicknessMm,
         layerHeightMm: state3dp.layerHeightMm,
         wallLoops: state3dp.wallLoops,
+        infillPct: state3dp.infillPct,
         brim: state3dp.brim,
         supportType: mapSupportToCore(state3dp.support)
     });
@@ -1009,45 +1036,59 @@ function buildP1SBedCage() {
     const hx = bx * 0.5;
     const hy = by * 0.5;
 
-    // 1. Subtle build-plate surface at Z = -0.001
-    const plateGeo = new THREE.PlaneGeometry(bx, by);
-    const plateMat = new THREE.MeshBasicMaterial({
-        color: 0xf1f5f9,
-        transparent: true,
-        opacity: 0.85,
-        side: THREE.DoubleSide
-    });
-    plateMat.userData.disposeOnClear = true;
-    const plateMesh = new THREE.Mesh(plateGeo, plateMat);
-    plateMesh.position.set(0, 0, -0.002);
-    bedGroup.add(plateMesh);
-
-    // 2. Bed grid lines (every 16 mm = 16 cells across 256 mm)
-    const minorPos = [];
-    const majorPos = [];
-    const stepMm = 16;
-    for (let mm = 0; mm <= P1S_SPEC.bedX; mm += stepMm) {
-        const x = (mm - BED_HALF_X) * MM_TO_SCENE;
-        const target = (mm % 64 === 0) ? majorPos : minorPos;
-        target.push(x, -hy, 0, x, hy, 0);
-    }
-    for (let mm = 0; mm <= P1S_SPEC.bedY; mm += stepMm) {
-        const y = (mm - BED_HALF_Y) * MM_TO_SCENE;
-        const target = (mm % 64 === 0) ? majorPos : minorPos;
-        target.push(-hx, y, 0, hx, y, 0);
+    // 1. Build-plate surface at Z = 0 (Photo mode: Bambu Lab P1S Textured PEI Build Plate with shadows)
+    if (appState.photoOn) {
+        const studio = createPhotoStudio(viewport);
+        const peiMat = studio?.peiMaterial || createBambuPEIMaterial();
+        const plateThickness = 0.03; // 3 mm physical PEI steel sheet
+        const plateGeo = new THREE.BoxGeometry(bx, by, plateThickness);
+        const plateMesh = new THREE.Mesh(plateGeo, peiMat);
+        plateMesh.position.set(0, 0, -plateThickness * 0.5 - 0.001);
+        plateMesh.receiveShadow = true;
+        plateMesh.castShadow = false;
+        bedGroup.add(plateMesh);
+    } else {
+        const plateGeo = new THREE.PlaneGeometry(bx, by);
+        const plateMat = new THREE.MeshBasicMaterial({
+            color: appState.arcticOn ? 0xffffff : 0xf1f5f9,
+            transparent: true,
+            opacity: appState.arcticOn ? 0.94 : 0.85,
+            side: THREE.DoubleSide
+        });
+        plateMat.userData.disposeOnClear = true;
+        const plateMesh = new THREE.Mesh(plateGeo, plateMat);
+        plateMesh.position.set(0, 0, -0.002);
+        bedGroup.add(plateMesh);
     }
 
-    const minorGeo = new THREE.BufferGeometry();
-    minorGeo.setAttribute('position', new THREE.Float32BufferAttribute(minorPos, 3));
-    const minorMat = new THREE.LineBasicMaterial({ color: 0xcbd5e1, transparent: true, opacity: 0.55 });
-    minorMat.userData.disposeOnClear = true;
-    bedGroup.add(new THREE.LineSegments(minorGeo, minorMat));
+    // 2. Bed grid lines (every 16 mm = 16 cells across 256 mm; hidden in Photo mode for clean PEI plate)
+    if (!appState.photoOn) {
+        const minorPos = [];
+        const majorPos = [];
+        const stepMm = 16;
+        for (let mm = 0; mm <= P1S_SPEC.bedX; mm += stepMm) {
+            const x = (mm - BED_HALF_X) * MM_TO_SCENE;
+            const target = (mm % 64 === 0) ? majorPos : minorPos;
+            target.push(x, -hy, 0, x, hy, 0);
+        }
+        for (let mm = 0; mm <= P1S_SPEC.bedY; mm += stepMm) {
+            const y = (mm - BED_HALF_Y) * MM_TO_SCENE;
+            const target = (mm % 64 === 0) ? majorPos : minorPos;
+            target.push(-hx, y, 0, hx, y, 0);
+        }
 
-    const majorGeo = new THREE.BufferGeometry();
-    majorGeo.setAttribute('position', new THREE.Float32BufferAttribute(majorPos, 3));
-    const majorMat = new THREE.LineBasicMaterial({ color: 0x94a3b8, transparent: true, opacity: 0.8 });
-    majorMat.userData.disposeOnClear = true;
-    bedGroup.add(new THREE.LineSegments(majorGeo, majorMat));
+        const minorGeo = new THREE.BufferGeometry();
+        minorGeo.setAttribute('position', new THREE.Float32BufferAttribute(minorPos, 3));
+        const minorMat = new THREE.LineBasicMaterial({ color: 0xcbd5e1, transparent: true, opacity: 0.55 });
+        minorMat.userData.disposeOnClear = true;
+        bedGroup.add(new THREE.LineSegments(minorGeo, minorMat));
+
+        const majorGeo = new THREE.BufferGeometry();
+        majorGeo.setAttribute('position', new THREE.Float32BufferAttribute(majorPos, 3));
+        const majorMat = new THREE.LineBasicMaterial({ color: 0x94a3b8, transparent: true, opacity: 0.8 });
+        majorMat.userData.disposeOnClear = true;
+        bedGroup.add(new THREE.LineSegments(majorGeo, majorMat));
+    }
 
     // 3. 256 × 256 × 256 mm build volume wireframe cage
     const cagePos = new Float32Array([
@@ -1170,24 +1211,53 @@ function renderRescaledModelMesh() {
     geo.setAttribute('color', new THREE.BufferAttribute(colors.subarray(0, cPtr), 3));
     geo.computeVertexNormals();
 
-    const mat = new THREE.MeshPhysicalMaterial({
-        vertexColors: true,
-        roughness: 0.52,
-        metalness: 0.04,
-        side: THREE.DoubleSide,
-        transparent: hasToolpaths,
-        opacity: hasToolpaths ? 0.24 : 0.92,
-        depthWrite: !hasToolpaths
-    });
+    const isPhoto = Boolean(appState.photoOn);
+    const isArctic = Boolean(appState.arcticOn);
+    const isWire = Boolean(appState.wireframeOn);
+    const mat = isPhoto
+        ? createPhotoMaterial({
+            preset: appState.photoMaterial || 'matte_pla',
+            colorHex: appState.photoColor || '#e8e4dc',
+            layerHeightMm: state3dp.layerHeightMm || 0.20,
+            showLayerLines: appState.photoLayerLines !== false,
+            wireframe: isWire,
+            sceneUnitsPerMm: MM_TO_SCENE
+        })
+        : isArctic
+            ? new THREE.MeshStandardMaterial({
+                color: 0xf1f5f9,
+                vertexColors: false,
+                roughness: 0.90,
+                metalness: 0.0,
+                side: THREE.DoubleSide,
+                wireframe: isWire,
+                transparent: hasToolpaths,
+                opacity: hasToolpaths ? 0.34 : 0.96,
+                depthWrite: !hasToolpaths
+            })
+            : new THREE.MeshPhysicalMaterial({
+                vertexColors: true,
+                roughness: 0.52,
+                metalness: 0.04,
+                side: THREE.DoubleSide,
+                wireframe: isWire,
+                transparent: hasToolpaths,
+                opacity: hasToolpaths ? 0.24 : 0.92,
+                depthWrite: !hasToolpaths
+            });
     mat.userData.disposeOnClear = true;
 
     const mesh = new THREE.Mesh(geo, mat);
-    mesh.renderOrder = hasToolpaths ? 1 : 2;
+    mesh.userData.is3dpSurface = true;
+    mesh.castShadow = isPhoto;
+    mesh.receiveShadow = isPhoto;
+    mesh.visible = Boolean(appState.groupVis.meshes !== false && appState.showQuadMeshes !== false);
+    mesh.renderOrder = (!isPhoto && hasToolpaths) ? 1 : 2;
     modelGroup.add(mesh);
 
-    // Subtle mm-space bounding wireframe anchored to the rescaled model (emerald/amber if fits, crimson if overflow)
+    // Subtle mm-space bounding wireframe anchored to the rescaled model (hidden in Photo mode for pure print look)
     const bb = rescaled.rescaledParams?.bboxMm;
-    if (bb && bb.min && bb.max) {
+    if (!isPhoto && bb && bb.min && bb.max) {
         const fitInfo = computeBedFitInfo(rescaled.rescaledParams);
         const x0 = (bb.min[0] - BED_HALF_X) * MM_TO_SCENE;
         const y0 = (bb.min[1] - BED_HALF_Y) * MM_TO_SCENE;
@@ -1214,6 +1284,8 @@ function renderRescaledModelMesh() {
         });
         bMat.userData.disposeOnClear = true;
         const bLines = new THREE.LineSegments(bGeo, bMat);
+        bLines.userData.is3dpBBox = true;
+        bLines.visible = Boolean(appState.showBoundingBox && appState.groupVis.bbox !== false);
         bLines.computeLineDistances();
         bLines.renderOrder = 15;
         modelGroup.add(bLines);
@@ -1223,6 +1295,11 @@ function renderRescaledModelMesh() {
 function renderToolpathLayers() {
     if (!toolpathGroup) return;
     clearGroup(toolpathGroup);
+    if (appState.photoOn) {
+        toolpathGroup.visible = false;
+        return;
+    }
+    toolpathGroup.visible = true;
 
     const layers = state3dp.layers;
     if (!Array.isArray(layers) || layers.length === 0) return;
@@ -1285,6 +1362,18 @@ function renderToolpathLayers() {
     // Always render 100% of the active scrubbed layer
     pushLayerToBuckets(layers[activeIdx], topBuckets);
 
+    const arcticPalette = {
+        outer_wall: 0x334155,
+        inner_wall: 0x64748b,
+        infill: 0x94a3b8,
+        support: 0x94a3b8,
+        support_interface: 0x64748b,
+        bridge: 0x475569,
+        brim: 0x64748b,
+        travel: 0xcbd5e1
+    };
+    const isArctic = Boolean(appState.arcticOn);
+
     const addBucket = (buckets, opacity, renderOrder) => {
         for (const f of FEATURE_ORDER) {
             const arr = buckets[f];
@@ -1292,7 +1381,7 @@ function renderToolpathLayers() {
             const geo = new THREE.BufferGeometry();
             geo.setAttribute('position', new THREE.Float32BufferAttribute(arr, 3));
             const mat = new THREE.LineBasicMaterial({
-                color: FEATURE_COLORS[f] ?? 0x334155,
+                color: isArctic ? (arcticPalette[f] ?? 0x475569) : (FEATURE_COLORS[f] ?? 0x334155),
                 transparent: opacity < 1,
                 opacity
             });
@@ -1326,6 +1415,20 @@ export function apply3dpVisibility() {
 
     if (print3dpGroup) {
         print3dpGroup.visible = onTab && state3dp.showPreview;
+    }
+    if (bedGroup) {
+        bedGroup.visible = Boolean(appState.groupVis.grid !== false);
+    }
+    if (toolpathGroup) {
+        toolpathGroup.visible = Boolean(appState.groupVis.graph !== false && appState.showCenterlineGraph !== false);
+    }
+    if (modelGroup) {
+        const showMesh = Boolean(appState.groupVis.meshes !== false && appState.showQuadMeshes !== false);
+        const showBBox = Boolean(appState.showBoundingBox && appState.groupVis.bbox !== false);
+        modelGroup.children.forEach((ch) => {
+            if (ch.userData?.is3dpSurface) ch.visible = showMesh;
+            else if (ch.userData?.is3dpBBox) ch.visible = showBBox;
+        });
     }
 
     if (viewport.mainGroup) {
@@ -1384,7 +1487,7 @@ export async function checkBambuStatus() {
     return state3dp.bambuStatus;
 }
 
-export async function runLocalSlice() {
+export async function runLocalSlice({ preserveValidatedArtifacts = false } = {}) {
     const t0 = performance.now();
     update3dpProgressUI({
         title: 'Quick Local Slice',
@@ -1463,9 +1566,11 @@ export async function runLocalSlice() {
 
     const sliced = sliceMeshLocal(state3dp.rescaled, {
         layerHeightMm: state3dp.layerHeightMm,
-        overhangAngleDeg: state3dp.overhangAngleDeg,
+        overhangAngleDeg: 90 - state3dp.overhangAngleDeg,
         wallLoops: state3dp.wallLoops,
         infillPct: state3dp.infillPct,
+        brim: state3dp.brim,
+        wallThicknessMm: state3dp.rescaled?.rescaledParams?.wallThicknessMm,
         supportType: mapSupportToCore(state3dp.support)
     });
 
@@ -1497,13 +1602,15 @@ export async function runLocalSlice() {
     });
     await nextPaintFrame();
 
-    state3dp.sliceSource = 'local';
+    if (!preserveValidatedArtifacts) {
+        state3dp.sliceSource = 'local';
+        state3dp.sliceSummary = sliced.summary || null;
+        state3dp.bambuArtifacts = null;
+        state3dp.bambuWarnings = [];
+        state3dp.lastValidatedJobId = null;
+        state3dp.downloadUrls = null;
+    }
     state3dp.layers = sliced.layers || [];
-    state3dp.sliceSummary = sliced.summary || null;
-    state3dp.bambuArtifacts = null;
-    state3dp.bambuWarnings = [];
-    state3dp.lastValidatedJobId = null;
-    state3dp.downloadUrls = null;
     state3dp.currentLayerIdx = Math.max(0, state3dp.layers.length - 1);
 
     render3dpScene();
@@ -1603,7 +1710,12 @@ export async function runBambuCLISlice() {
                 dimParams: state3dp.dimParams,
                 options: {
                     ...currentRescaleOpts(),
-                    ...currentSlicerOpts()
+                    ...currentSlicerOpts(),
+                    optPreset: state3dp.optPreset,
+                    targetTimeMin: Math.round((Number(state3dp.targetTimeHr) || 6) * 60),
+                    targetWeightG: Number(state3dp.targetWeightG) || 150,
+                    maxValidate: Number(state3dp.maxCliValidate) || 4,
+                    includeUnder6hr: true
                 }
             })
         });
@@ -1652,6 +1764,21 @@ export async function runBambuCLISlice() {
         } else if (data.validated) {
             state3dp.bambuStatus.available = true;
             state3dp.bambuStatus.checked = true;
+        }
+
+        // Sync validated Bambu CLI metrics straight back into the selected Optimizer candidate row
+        if (data.validated && state3dp.optResult && Array.isArray(state3dp.optResult.candidates) &&
+            state3dp.selectedCandidateIdx >= 0 && state3dp.selectedCandidateIdx < state3dp.optResult.candidates.length) {
+            const selCand = state3dp.optResult.candidates[state3dp.selectedCandidateIdx];
+            if (selCand && summary) {
+                selCand.validated = true;
+                selCand.jobId = state3dp.lastValidatedJobId;
+                selCand.downloadUrls = state3dp.downloadUrls;
+                selCand.metrics = { ...(selCand.metrics || {}), ...summary };
+                if (Number.isFinite(summary.printabilityScore)) selCand.score = summary.printabilityScore;
+                if (summary.grade) selCand.grade = summary.grade;
+                renderOptTable();
+            }
         }
 
         render3dpScene();
@@ -1789,7 +1916,12 @@ export async function runPrintabilityOptimizer() {
                 dimParams: state3dp.dimParams,
                 options: {
                     ...currentRescaleOpts(),
-                    ...currentSlicerOpts()
+                    ...currentSlicerOpts(),
+                    optPreset: state3dp.optPreset,
+                    targetTimeMin: Math.round((Number(state3dp.targetTimeHr) || 6) * 60),
+                    targetWeightG: Number(state3dp.targetWeightG) || 150,
+                    maxValidate: Number(state3dp.maxCliValidate) || 4,
+                    includeUnder6hr: true
                 }
             })
         });
@@ -1837,7 +1969,7 @@ export async function runPrintabilityOptimizer() {
             bestJobId,
             bestDownloadUrls
         };
-        if (bestDownloadUrls && !state3dp.downloadUrls) {
+        if (bestDownloadUrls) {
             state3dp.lastValidatedJobId = bestJobId;
             state3dp.downloadUrls = bestDownloadUrls;
         }
@@ -1869,7 +2001,11 @@ export async function runPrintabilityOptimizer() {
         // Offline / static-server fallback using pure-JS core optimizer
         const localOpt = generateOptimizationCandidates(state3dp.meshSnapshot, state3dp.dimParams, {
             ...currentRescaleOpts(),
-            ...currentSlicerOpts()
+            ...currentSlicerOpts(),
+            optPreset: state3dp.optPreset,
+            targetTimeMin: Math.round((Number(state3dp.targetTimeHr) || 6) * 60),
+            targetWeightG: Number(state3dp.targetWeightG) || 150,
+            includeUnder6hr: true
         });
         state3dp.optResult = {
             source: 'local',
@@ -1918,6 +2054,12 @@ export function applyCandidateRecipe(candidateIndex = 0) {
     if (!cand) return { ok: false, error: 'INVALID_CANDIDATE' };
 
     state3dp.selectedCandidateIdx = idx;
+    const fitOpts = cand.fitOpts || null;
+    if (fitOpts && fitOpts.fitMode) {
+        state3dp.fitMode = fitOpts.fitMode;
+        if (Number.isFinite(Number(fitOpts.targetZMm))) state3dp.targetZMm = Number(fitOpts.targetZMm);
+        if (Number.isFinite(Number(fitOpts.marginMm))) state3dp.marginMm = Number(fitOpts.marginMm);
+    }
     const rot = cand.orientationDeg || cand.rotationDeg || { x: 0, y: 0, z: 0 };
     state3dp.rotXDeg = Number(rot.x) || 0;
     state3dp.rotYDeg = Number(rot.y) || 0;
@@ -1935,7 +2077,13 @@ export function applyCandidateRecipe(candidateIndex = 0) {
 
     syncControlsFromState();
 
-    // If applying the #0 best recipe and we already have Bambu-validated G-code layers, load them directly!
+    // Check if this candidate was already validated via Bambu Studio CLI during optimization
+    const candJobId = cand.jobId || (idx === 0 ? opt.bestJobId : null) || null;
+    const candDownloadUrls = cand.downloadUrls || (idx === 0 ? opt.bestDownloadUrls : null) || (cand.validated && candJobId ? {
+        threemf: `/api/3dp/artifact?jobId=${encodeURIComponent(candJobId)}&kind=3mf`,
+        gcode: `/api/3dp/artifact?jobId=${encodeURIComponent(candJobId)}&kind=gcode`
+    } : null);
+    const hasValidatedArtifacts = Boolean(cand.validated && candDownloadUrls);
     const isBestWithGcode = (idx === 0 && Array.isArray(opt.bestGcodeLayers) && opt.bestGcodeLayers.length > 0);
     recomputeRescaleAndAnalysis({ clearToolpaths: !isBestWithGcode });
 
@@ -1943,10 +2091,17 @@ export function applyCandidateRecipe(candidateIndex = 0) {
         state3dp.sliceSource = 'bambu_cli';
         state3dp.layers = opt.bestGcodeLayers;
         state3dp.sliceSummary = cand.metrics || opt.bestSummary || null;
-        state3dp.lastValidatedJobId = opt.bestJobId || cand.jobId || null;
-        state3dp.downloadUrls = opt.bestDownloadUrls || cand.downloadUrls || null;
+        state3dp.lastValidatedJobId = candJobId;
+        state3dp.downloadUrls = candDownloadUrls;
         state3dp.currentLayerIdx = Math.max(0, state3dp.layers.length - 1);
         render3dpScene();
+    } else if (hasValidatedArtifacts) {
+        // Restore already-validated Bambu CLI artifacts (.3mf & .gcode) immediately — no re-validation needed!
+        state3dp.sliceSource = 'bambu_cli';
+        state3dp.sliceSummary = cand.metrics || null;
+        state3dp.lastValidatedJobId = candJobId;
+        state3dp.downloadUrls = candDownloadUrls;
+        runLocalSlice({ preserveValidatedArtifacts: true });
     } else {
         runLocalSlice();
     }
@@ -1988,11 +2143,16 @@ export function exportRescaledSTL() {
     return { ok: true, filename: name, bytes: bytes.byteLength };
 }
 
-export function exportBambu3MF() {
-    const url = state3dp.downloadUrls?.threemf || null;
+export async function exportBambu3MF() {
+    let url = state3dp.downloadUrls?.threemf || null;
     if (!url) {
-        showToast('Run Validate Bambu CLI first to generate a P1S .3mf', { tone: 'warn' });
-        return { ok: false, error: 'NO_3MF_ARTIFACT' };
+        showToast('Slicing selected recipe via Bambu CLI to generate .3MF…', { tone: 'info' });
+        const sliceRes = await runBambuCLISlice();
+        url = state3dp.downloadUrls?.threemf || null;
+        if (!sliceRes?.ok || !url) {
+            showToast('Could not generate .3MF (Bambu CLI unavailable or out of bed)', { tone: 'error' });
+            return { ok: false, error: 'NO_3MF_ARTIFACT' };
+        }
     }
     const jobTag = state3dp.lastValidatedJobId || 'p1s';
     const filename = `topogen_p1s_${jobTag}.3mf`;
@@ -2014,6 +2174,44 @@ export function exportBambu3MF() {
             ['Printer', 'Bambu Lab P1S'],
             ['Layers', String(state3dp.layers.length)],
             ['Format', 'Sliced .3MF']
+        ],
+        logLine: `Triggered download: ${url}`
+    });
+    showToast(`Downloading ${filename}`, { tone: 'success' });
+    return { ok: true, filename, url };
+}
+
+export async function exportBambuGcode() {
+    let url = state3dp.downloadUrls?.gcode || null;
+    if (!url) {
+        showToast('Slicing selected recipe via Bambu CLI to generate .gcode…', { tone: 'info' });
+        const sliceRes = await runBambuCLISlice();
+        url = state3dp.downloadUrls?.gcode || null;
+        if (!sliceRes?.ok || !url) {
+            showToast('Could not generate .gcode (Bambu CLI unavailable or out of bed)', { tone: 'error' });
+            return { ok: false, error: 'NO_GCODE_ARTIFACT' };
+        }
+    }
+    const jobTag = state3dp.lastValidatedJobId || 'p1s';
+    const filename = `topogen_p1s_${jobTag}.gcode`;
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+
+    update3dpProgressUI({
+        title: 'Export Bambu .gcode',
+        status: 'done',
+        percent: 100,
+        stage: `Downloading ${filename}`,
+        elapsedMs: 1,
+        kv: [
+            ['File', filename],
+            ['Printer', 'Bambu Lab P1S'],
+            ['Layers', String(state3dp.layers.length)],
+            ['Format', 'Validated G-code']
         ],
         logLine: `Triggered download: ${url}`
     });
@@ -2139,18 +2337,27 @@ function update3dpReadouts() {
 
     setBadge('dp3-source-badge', `Src: ${state3dp.sourceLabel}`, state3dp.meshSnapshot ? 'info' : '');
 
+    const rp = state3dp.rescaled?.rescaledParams || null;
+    const fitInfo = computeBedFitInfo(rp);
+    const canExportBambu = Boolean(state3dp.meshSnapshot && fitInfo.fitsBed && (state3dp.downloadUrls?.threemf || state3dp.bambuStatus.available));
     const btn3mf = $('btn-dp3-export-3mf');
     if (btn3mf) {
         const has3mf = Boolean(state3dp.downloadUrls?.threemf);
-        btn3mf.disabled = !has3mf;
+        btn3mf.disabled = !canExportBambu;
         btn3mf.title = has3mf
-            ? 'Download Bambu Lab P1S sliced .3mf project'
-            : 'Run Validate Bambu CLI first to generate a P1S .3mf';
+            ? 'Download Bambu Lab P1S sliced .3mf project (ready)'
+            : 'Click to slice via Bambu CLI and download .3mf automatically';
+    }
+    const btnGcode = $('btn-dp3-export-gcode');
+    if (btnGcode) {
+        const hasGcode = Boolean(state3dp.downloadUrls?.gcode);
+        btnGcode.disabled = !canExportBambu;
+        btnGcode.title = hasGcode
+            ? 'Download Bambu Lab P1S validated plate_1.gcode (ready)'
+            : 'Click to slice via Bambu CLI and download .gcode automatically';
     }
 
     // 1. Dimensional readout & strict P1S bed-fit gate
-    const rp = state3dp.rescaled?.rescaledParams || null;
-    const fitInfo = computeBedFitInfo(rp);
     const outBanner = $('dp3-out-of-bed-banner');
     const btnLocal = $('btn-dp3-slice-local');
     const btnBambu = $('btn-dp3-slice-bambu');
@@ -2221,38 +2428,132 @@ function update3dpReadouts() {
     updateLayerScrubberUI();
 }
 
+export function clearOptimizerCandidates() {
+    state3dp.optResult = null;
+    state3dp.selectedCandidateIdx = -1;
+    renderOptTable();
+    setStatus('Cleared optimizer candidate sets. Choose a preset/target and click Optimize Paths to generate new sets.');
+    return { ok: true, cleared: true };
+}
+
+function loadCandidateSetsLocally() {
+    if (!state3dp.meshSnapshot) return;
+    const localOpt = generateOptimizationCandidates(state3dp.meshSnapshot, state3dp.dimParams, {
+        ...currentRescaleOpts(),
+        ...currentSlicerOpts(),
+        optPreset: state3dp.optPreset,
+        targetTimeMin: Math.round((Number(state3dp.targetTimeHr) || 6) * 60),
+        targetWeightG: Number(state3dp.targetWeightG) || 150,
+        includeUnder6hr: true
+    });
+    state3dp.optResult = {
+        source: 'local',
+        baseline: localOpt.baseline || null,
+        best: localOpt.best || null,
+        candidates: localOpt.candidates || [],
+        bestGcodeLayers: null,
+        bestSummary: null
+    };
+    state3dp.selectedCandidateIdx = -1;
+    renderOptTable();
+}
+
 function renderOptTable() {
-    const tbody = $('dp3-opt-tbody');
+    const container = $('dp3-opt-groups');
     const btnApply = $('btn-dp3-apply-best');
-    if (!tbody) return;
+    const btnFold = $('btn-dp3-toggle-fold');
+    if (!container) return;
 
     const opt = state3dp.optResult;
     if (!opt || !Array.isArray(opt.candidates) || opt.candidates.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="6" class="text-center text-gray-400 py-2">Run optimizer to rank P1S recipes</td></tr>';
+        container.innerHTML = '<div class="text-center text-gray-400 text-[9px] py-2 border border-gray-800 rounded">Sync geometry or click Optimize to load Standard (8) + &lt;6hr (6) candidate sets</div>';
         if (btnApply) btnApply.disabled = true;
         setBadge('dp3-opt-badge', 'Idle', '');
         return;
     }
 
     if (btnApply) btnApply.disabled = false;
-    setBadge('dp3-opt-badge', opt.source === 'bambu_cli' ? 'CLI Ranked' : 'Ranked', 'pass');
 
-    tbody.innerHTML = opt.candidates.slice(0, 8).map((c, i) => {
+    const indexed = opt.candidates.map((c, idx) => ({ c, idx }));
+    const stdRows = indexed.filter(({ c }) => (c.candidateGroup || 'standard') === 'standard').slice(0, 8);
+    const u6Rows = indexed.filter(({ c }) => c.candidateGroup === 'under6hr').slice(0, 6);
+
+    const totalShown = stdRows.length + u6Rows.length;
+    setBadge('dp3-opt-badge', opt.source === 'bambu_cli' ? `CLI · ${stdRows.length}+${u6Rows.length}` : `${stdRows.length}+${u6Rows.length} Loaded`, 'pass');
+
+    const goalTitle = state3dp.optPreset === 'target_weight'
+        ? `< ${Math.round(state3dp.targetWeightG)} g Target Weight`
+        : (state3dp.optPreset === 'least_support'
+            ? 'Least Support Picks'
+            : `< ${Number(state3dp.targetTimeHr || 6).toFixed(1).replace(/\.0$/, '')} hr Target Print`);
+    const groups = [
+        {
+            id: 'standard',
+            title: 'Standard Printability',
+            rows: stdRows,
+            pillTone: 'info'
+        },
+        {
+            id: 'under6hr',
+            title: goalTitle,
+            rows: u6Rows,
+            pillTone: 'pass'
+        }
+    ].filter((g) => g.rows.length > 0);
+
+    const allCollapsed = groups.length > 0 && groups.every((g) => Boolean(state3dp.collapsedGroups[g.id]));
+    if (btnFold) btnFold.textContent = allCollapsed ? '▸ Unfold' : '▾ Fold';
+
+    const renderGroupRows = (rows, isUnder6) => rows.map(({ c, idx }, localRank) => {
         const rot = c.orientationDeg || c.rotationDeg || { x: 0, y: 0, z: 0 };
         const sOpts = c.slicerOpts || c.options || c;
         const suppPct = c.metrics?.supportPct ?? c.supportPct ?? c.analysis?.estimatedSupportRatioPct;
         const timeMin = c.metrics?.printTimeMin ?? c.metrics?.estimatedTimeMin ?? c.printTimeMin ?? c.analysis?.estimatedPrintTimeMin;
         const candScore = c.metrics?.printabilityScore ?? c.score;
-        const cls = i === 0 ? 'is-best' : (i === state3dp.selectedCandidateIdx ? 'is-selected' : '');
-        const tag = i === 0 ? '★1' : (c.isBaseline ? 'Base' : String(i + 1));
-        return `<tr class="${cls}" data-dp3-cand="${i}" title="${escapeHtml(c.label || '')}">` +
+        const zMm = c.fitOpts?.targetZMm ?? c.rescaledParams?.bboxMm?.size?.[2];
+        const isSelected = idx === state3dp.selectedCandidateIdx;
+        const cls = isSelected ? 'is-selected' : (localRank === 0 ? 'is-best' : '');
+        const tag = localRank === 0 ? '★1' : (c.isBaseline ? 'Base' : String(localRank + 1));
+        const orientCell = isUnder6 && Number.isFinite(Number(zMm))
+            ? `${rot.y === 90 ? 'H90°' : `${rot.x}/${rot.y}°`} · ${Math.round(Number(zMm))}mm`
+            : `${rot.x}/${rot.y}/${rot.z}°`;
+        const timeStr = c.validated ? `${fmtMinutes(timeMin)} ✓` : `~${fmtMinutes(timeMin)}`;
+        return `<tr class="${cls}" data-dp3-cand="${idx}" title="${escapeHtml(c.label || '')}${c.validated ? ' (Bambu CLI validated)' : ' (Analytical P1S estimate — click Validate Bambu CLI for exact time)'}">` +
             `<td>${tag}</td>` +
-            `<td>${rot.x}/${rot.y}/${rot.z}°</td>` +
-            `<td>${escapeHtml(sOpts.support || 'tree')} ${sOpts.supportAngle || 35}°</td>` +
+            `<td>${orientCell}</td>` +
+            `<td>${escapeHtml(sOpts.support || 'tree')} ${sOpts.supportAngle || 30}°</td>` +
             `<td>${fmtNum(suppPct, 1)}%</td>` +
-            `<td>${fmtMinutes(timeMin)}</td>` +
+            `<td>${timeStr}</td>` +
             `<td><strong>${Math.round(Number(candScore) || 0)}</strong></td>` +
             `</tr>`;
+    }).join('');
+
+    container.innerHTML = groups.map((g) => {
+        const collapsed = Boolean(state3dp.collapsedGroups[g.id]);
+        const bestRow = g.rows[0]?.c;
+        const bestScore = bestRow ? Math.round(Number(bestRow.metrics?.printabilityScore ?? bestRow.score) || 0) : null;
+        const bestTime = bestRow ? fmtMinutes(bestRow.metrics?.printTimeMin ?? bestRow.analysis?.estimatedPrintTimeMin) : '—';
+        const metaPill = g.id === 'under6hr'
+            ? `<span class="dp3-badge is-pass">${bestTime} · ${bestScore ?? '—'}</span>`
+            : `<span class="dp3-badge is-info">Best ${bestScore ?? '—'}</span>`;
+        return `<div class="dp3-fold-group${collapsed ? ' is-collapsed' : ''}" data-dp3-group="${g.id}">` +
+            `<button type="button" class="dp3-fold-hdr" data-dp3-fold="${g.id}" aria-expanded="${!collapsed}">` +
+                `<span class="dp3-fold-title-wrap">` +
+                    `<span class="dp3-fold-chev">${collapsed ? '▸' : '▾'}</span>` +
+                    `<span>${escapeHtml(g.title)}</span>` +
+                    `<span class="dp3-badge">${g.rows.length}</span>` +
+                `</span>` +
+                `<span class="dp3-fold-meta">${metaPill}</span>` +
+            `</button>` +
+            `<div class="dp3-fold-body">` +
+                `<div class="dp3-table-wrap">` +
+                    `<table class="dp3-table">` +
+                        `<thead><tr><th>#</th><th>${g.id === 'under6hr' ? 'Orient · Z' : 'Orient'}</th><th>Support</th><th>Supp%</th><th>Time</th><th>Score</th></tr></thead>` +
+                        `<tbody>${renderGroupRows(g.rows, g.id === 'under6hr')}</tbody>` +
+                    `</table>` +
+                `</div>` +
+            `</div>` +
+        `</div>`;
     }).join('');
 }
 
@@ -2268,6 +2569,9 @@ export function initTab3dp() {
     // Register strictly isolated tab-switch hooks for display_hud.js
     actions.onEnter3dpTab = () => {
         syncSnapshotIfChanged({ reason: 'tab-enter' });
+        if (state3dp.meshSnapshot && (!state3dp.optResult || !state3dp.optResult.candidates?.length)) {
+            loadCandidateSetsLocally();
+        }
         apply3dpVisibility();
         fitP1SCamera();
         if (!state3dp.bambuStatus.checked) {
@@ -2285,6 +2589,13 @@ export function initTab3dp() {
     };
 
     actions.apply3dpVisibility = apply3dpVisibility;
+    actions.refresh3dpDisplay = () => {
+        if (print3dpGroup) render3dpScene();
+    };
+    actions.refresh3dpDisplay = () => {
+        if (appState.activeTabId !== 'tab-3dp') return;
+        render3dpScene();
+    };
 
     actions.get3dpOverlayMetrics = () => {
         const rp = state3dp.rescaled?.rescaledParams || null;
@@ -2334,11 +2645,13 @@ export function initTab3dp() {
     // Header actions
     $('btn-dp3-sync')?.addEventListener('click', () => {
         syncSnapshotFromWorkbench();
+        loadCandidateSetsLocally();
         fitP1SCamera();
     });
     $('btn-dp3-fit-cam')?.addEventListener('click', () => fitP1SCamera());
     $('btn-dp3-export-stl')?.addEventListener('click', () => exportRescaledSTL());
     $('btn-dp3-export-3mf')?.addEventListener('click', () => exportBambu3MF());
+    $('btn-dp3-export-gcode')?.addEventListener('click', () => exportBambuGcode());
 
     $('chk-dp3-preview')?.addEventListener('change', (e) => {
         state3dp.showPreview = e.target.checked;
@@ -2452,10 +2765,54 @@ export function initTab3dp() {
         requestRender(4);
     });
 
-    // Optimizer controls
+    // Optimizer controls (presets, target params, clear, folding/collapsible candidate groups)
+    document.querySelectorAll('.dp3-opt-preset-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            state3dp.optPreset = btn.dataset.dp3OptPreset || 'balanced';
+            document.querySelectorAll('.dp3-opt-preset-btn').forEach((b) => {
+                b.classList.toggle('seg-on', b.dataset.dp3OptPreset === state3dp.optPreset);
+            });
+            if (state3dp.optResult && state3dp.meshSnapshot) {
+                loadCandidateSetsLocally();
+            }
+        });
+    });
+    $('num-dp3-target-hr')?.addEventListener('change', (e) => {
+        const v = Number(e.target.value);
+        if (Number.isFinite(v) && v >= 0.5 && v <= 48) {
+            state3dp.targetTimeHr = v;
+            if (state3dp.optResult && state3dp.meshSnapshot) loadCandidateSetsLocally();
+        }
+    });
+    $('num-dp3-target-wt')?.addEventListener('change', (e) => {
+        const v = Number(e.target.value);
+        if (Number.isFinite(v) && v >= 15 && v <= 2000) {
+            state3dp.targetWeightG = v;
+            if (state3dp.optResult && state3dp.meshSnapshot) loadCandidateSetsLocally();
+        }
+    });
+    $('sel-dp3-cli-runs')?.addEventListener('change', (e) => {
+        state3dp.maxCliValidate = Number(e.target.value) || 4;
+    });
+    $('btn-dp3-clear-opt')?.addEventListener('click', () => clearOptimizerCandidates());
     $('btn-dp3-optimize')?.addEventListener('click', () => runPrintabilityOptimizer());
     $('btn-dp3-apply-best')?.addEventListener('click', () => applyCandidateRecipe(0));
-    $('dp3-opt-tbody')?.addEventListener('click', (e) => {
+    $('btn-dp3-toggle-fold')?.addEventListener('click', () => {
+        const keys = ['standard', 'under6hr'];
+        const allCollapsed = keys.every((k) => Boolean(state3dp.collapsedGroups[k]));
+        for (const k of keys) state3dp.collapsedGroups[k] = !allCollapsed;
+        renderOptTable();
+    });
+    $('dp3-opt-groups')?.addEventListener('click', (e) => {
+        const foldBtn = e.target.closest('[data-dp3-fold]');
+        if (foldBtn) {
+            const gId = foldBtn.dataset.dp3Fold;
+            if (gId) {
+                state3dp.collapsedGroups[gId] = !state3dp.collapsedGroups[gId];
+                renderOptTable();
+            }
+            return;
+        }
         const tr = e.target.closest('tr[data-dp3-cand]');
         if (!tr) return;
         const idx = Number(tr.dataset.dp3Cand);
@@ -2527,12 +2884,14 @@ export const print3dpApi = {
     sliceLocal: runLocalSlice,
     sliceBambuCLI: runBambuCLISlice,
     optimize: runPrintabilityOptimizer,
+    clearOptimizer: clearOptimizerCandidates,
     applyBestRecipe: () => applyCandidateRecipe(0),
     applyCandidate: applyCandidateRecipe,
     setLayer: setCurrentLayer,
     togglePlayback: toggleLayerPlayback,
     exportSTL: exportRescaledSTL,
     export3MF: exportBambu3MF,
+    exportGcode: exportBambuGcode,
     fitCamera: fitP1SCamera,
     checkBambuStatus
 };

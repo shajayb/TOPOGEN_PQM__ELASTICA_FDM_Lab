@@ -244,10 +244,37 @@
                     <span id="val-disp-edge-size" class="font-mono text-[9px] text-gray-300 w-10 text-right shrink-0">1.5px</span>
                 </div>
             </div>
-            <div class="grid grid-cols-3 gap-1 pt-1.5 border-t border-gray-800 font-sans">
-                <button id="btn-wireframe" class="cad-btn py-1">Wireframe</button>
-                <button id="btn-zoom" class="cad-btn py-1">Zoom Fit</button>
+            <div class="grid grid-cols-4 gap-1 pt-1.5 border-t border-gray-800 font-sans">
+                <button id="btn-wireframe" class="cad-btn py-1">Wire</button>
+                <button id="btn-zoom" class="cad-btn py-1">Fit</button>
                 <button id="btn-arctic" class="cad-btn py-1">Arctic</button>
+                <button id="btn-photo" class="cad-btn cyan py-1" title="Photo Studio Mode — Physically-shaded PBR materials, studio softbox HDRI &amp; contact shadows">Photo</button>
+            </div>
+            <div id="photo-studio-controls" class="hidden pt-1.5 border-t border-gray-800 space-y-1.5 font-sans">
+                <div class="flex items-center justify-between text-[9px]">
+                    <span class="uppercase font-semibold tracking-wider text-gray-400">Photo Material</span>
+                    <label class="flex items-center space-x-1 cursor-pointer text-gray-300" title="Show subtle FDM print layer ridges on PLA materials">
+                        <input type="checkbox" id="chk-photo-layer-lines" checked class="rounded">
+                        <span>Layer Lines</span>
+                    </label>
+                </div>
+                <div class="grid grid-cols-4 gap-1">
+                    <button type="button" data-photo-mat="matte_pla" class="photo-mat-btn cad-btn seg-on text-[8.5px] py-0.5 px-1">Matte PLA</button>
+                    <button type="button" data-photo-mat="silk_pla" class="photo-mat-btn cad-btn text-[8.5px] py-0.5 px-1">Silk PLA</button>
+                    <button type="button" data-photo-mat="gypsum_plaster" class="photo-mat-btn cad-btn text-[8.5px] py-0.5 px-1">Plaster</button>
+                    <button type="button" data-photo-mat="brushed_steel" class="photo-mat-btn cad-btn text-[8.5px] py-0.5 px-1">Steel</button>
+                </div>
+                <div class="flex items-center justify-between gap-1 pt-0.5">
+                    <span class="text-[8.5px] text-gray-400 shrink-0">Color</span>
+                    <div class="flex items-center gap-1.5">
+                        <button type="button" data-photo-color="#e8e4dc" class="photo-swatch is-active" style="background:#e8e4dc" title="Ivory"></button>
+                        <button type="button" data-photo-color="#2f343a" class="photo-swatch" style="background:#2f343a" title="Charcoal"></button>
+                        <button type="button" data-photo-color="#c86446" class="photo-swatch" style="background:#c86446" title="Terracotta"></button>
+                        <button type="button" data-photo-color="#7c9082" class="photo-swatch" style="background:#7c9082" title="Sage"></button>
+                        <button type="button" data-photo-color="#00ae42" class="photo-swatch" style="background:#00ae42" title="Bambu Green"></button>
+                        <button type="button" data-photo-color="#2b5ea8" class="photo-swatch" style="background:#2b5ea8" title="Cobalt"></button>
+                    </div>
+                </div>
             </div>
         </div>
 

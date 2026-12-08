@@ -2127,3 +2127,89 @@ body.goldilocks-h3 .goldilocks-guide-prose {
     white-space: pre-wrap;
     margin: 0;
 }
+
+/* ==========================================================================
+   Photo Studio Display Mode Controls (Viewport Display HUD)
+   ========================================================================== */
+.photo-swatch {
+    width: 17px;
+    height: 17px;
+    border-radius: 9999px;
+    border: 1.5px solid #94a3b8;
+    padding: 0;
+    cursor: pointer;
+    box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.16);
+    transition: transform 0.12s ease, box-shadow 0.12s ease, border-color 0.12s ease;
+}
+
+.photo-swatch:hover {
+    transform: scale(1.12);
+    border-color: #334155;
+}
+
+.photo-swatch.is-active {
+    border-color: var(--accent-primary);
+    box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.35);
+    transform: scale(1.1);
+}
+
+/* 8. 3DP Collapsible Candidate Groups */
+.dp3-fold-group {
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    background: #ffffff;
+    overflow: hidden;
+}
+.dp3-fold-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    width: 100%;
+    padding: 5px 8px;
+    background: #f8fafc;
+    border: none;
+    border-bottom: 1px solid #e2e8f0;
+    cursor: pointer;
+    text-align: left;
+    font-size: 9.5px;
+    font-weight: 700;
+    color: #0f172a;
+    transition: background 0.12s ease;
+}
+.dp3-fold-hdr:hover {
+    background: #f1f5f9;
+}
+.dp3-fold-group.is-collapsed .dp3-fold-hdr {
+    border-bottom: none;
+}
+.dp3-fold-group.is-collapsed .dp3-fold-body {
+    display: none;
+}
+.dp3-fold-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+}
+.dp3-fold-chev {
+    font-size: 9px;
+    color: #64748b;
+    width: 10px;
+    display: inline-block;
+    text-align: center;
+}
+.dp3-fold-meta {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+}
+.dp3-fold-body {
+    padding: 0;
+}
+.dp3-fold-body .dp3-table-wrap {
+    border: none;
+    border-radius: 0;
+    margin: 0;
+}

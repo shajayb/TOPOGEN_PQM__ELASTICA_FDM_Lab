@@ -21,3 +21,6 @@ TOPOGEN_FDM_Foundry/video_build/raw*/
 Thumbs.db
 TOPOGEN_FDM_Foundry/runs/.bench_cache.json
 TOPOGEN_FDM_Foundry/runs/_tmp*
+
+# Local External Slicer Tools (Bambu Studio CLI binaries & DLLs)
+tools/bambu/

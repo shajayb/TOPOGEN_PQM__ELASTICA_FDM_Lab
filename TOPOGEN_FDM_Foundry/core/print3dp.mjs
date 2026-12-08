@@ -550,7 +550,8 @@ export function analyzePrintability(triMesh, opts = {}) {
             overhangAreaMm2 += area;
             overhangFaceIndices.push(t);
             const horizProjArea = area * Math.abs(nz);
-            supportVolProxyMm3 += horizProjArea * Math.max(0, avgZ - minZ) * 0.22;
+            // Calibrated to Bambu Lab P1S tree(auto) support column + branch volume on tubular lattices
+            supportVolProxyMm3 += horizProjArea * Math.max(0, avgZ - minZ) * 0.48;
             const sev = clamp((-nz - sinOverhang) / Math.max(1e-6, 1 - sinOverhang), 0, 1);
             faceOverhangSeverity[t] = sev;
             if (nz < -sinCritical) {
@@ -595,14 +596,35 @@ export function analyzePrintability(triMesh, opts = {}) {
     const thinWallWarning = minFeatureMm > 0 && minFeatureMm < P1S_SPEC.minWallMm;
 
     // Estimated support ratio proxy (%) based on support volume vs model volume
+    const supportType = opts.supportType ?? 'tree';
+    const effSupportVolMm3 = supportType === 'none'
+        ? 0
+        : (supportType === 'normal' ? supportVolProxyMm3 * 1.18 : supportVolProxyMm3);
     const denomVol = Math.max(volumeMm3, totalSurfaceAreaMm2 * 1.2, 100);
-    const estimatedSupportRatioPct = clamp((supportVolProxyMm3 / (denomVol + supportVolProxyMm3)) * 100, 0, 85);
+    const estimatedSupportRatioPct = supportType === 'none'
+        ? 0
+        : clamp((effSupportVolMm3 / (denomVol + effSupportVolMm3)) * 100, 0, 85);
 
-    // Rough print-time proxy (minutes) for PLA on P1S (~14 mm^3/s effective avg incl. travels)
+    // Calibrated Bambu Lab P1S PLA print-time estimator (minutes):
+    // Real P1S CLI measurements on tubular PQ lattices (wallLoops=2, 10-15% infill, 0.20-0.24mm)
+    // average ~5.6-6.5 mm^3/s effective throughput (incl. outer/overhang wall slowdowns & bridges)
+    // plus ~0.16 min/layer for travel, retractions, and layer changes.
     const layerHeightMm = Number.isFinite(opts.layerHeightMm) ? opts.layerHeightMm : P1S_SPEC.defaultLayerHeightMm;
+    const wallLoops = clamp(Number(opts.wallLoops) || 2, 1, 8);
+    const infillFrac = clamp((Number.isFinite(opts.infillPct) ? opts.infillPct : 15) / 100, 0, 1);
     const estLayers = Math.max(1, Math.ceil(bbox.size[2] / layerHeightMm));
-    const estModelVolShellMm3 = Math.min(volumeMm3, totalSurfaceAreaMm2 * 0.9) + volumeMm3 * 0.15;
-    const estPrintTimeMin = clamp((estModelVolShellMm3 + supportVolProxyMm3 * 0.6) / (10.5 * 60) + estLayers * 0.06, 5, 1440);
+    const shellThicknessMm = wallLoops * P1S_SPEC.extrusionWidthMm;
+    const estShellVolMm3 = Math.min(volumeMm3, totalSurfaceAreaMm2 * shellThicknessMm);
+    const estInfillVolMm3 = Math.max(0, volumeMm3 - estShellVolMm3) * (infillFrac * 1.15);
+    const estTotalExtrudeMm3 = estShellVolMm3 + estInfillVolMm3 + effSupportVolMm3 * 0.72;
+    const estFilamentG = round1(estTotalExtrudeMm3 * (1.26 / 1000));
+    // Slightly higher volumetric throughput at thicker layer heights (0.24mm vs 0.16mm)
+    const effFlowMm3s = clamp(7.8 * (layerHeightMm / 0.20) ** 0.35, 5.8, 10.5);
+    const estPrintTimeMin = clamp(
+        estTotalExtrudeMm3 / (effFlowMm3s * 60) + estLayers * 0.11 + (effSupportVolMm3 > 0 ? estLayers * 0.025 : 0),
+        5,
+        2880
+    );
 
     const scoreDetail = scorePrintCandidate({
         fitsBed,
@@ -612,10 +634,14 @@ export function analyzePrintability(triMesh, opts = {}) {
         bedContactAreaMm2,
         footprintAreaMm2: Math.max(1, bbox.size[0] * bbox.size[1]),
         printTimeMin: estPrintTimeMin,
+        totalFilamentG: estFilamentG,
         thinWallWarning,
         wallLoops: opts.wallLoops ?? 2,
         brim: opts.brim ?? 'auto',
-        supportType: opts.supportType ?? 'tree'
+        supportType: opts.supportType ?? 'tree',
+        optPreset: opts.optPreset,
+        targetTimeMin: opts.targetTimeMin,
+        targetWeightG: opts.targetWeightG
     });
 
     return {
@@ -647,6 +673,7 @@ export function analyzePrintability(triMesh, opts = {}) {
         thinWallWarning,
         estimatedSupportRatioPct: round2(estimatedSupportRatioPct),
         estimatedPrintTimeMin: round1(estPrintTimeMin),
+        estimatedFilamentG: estFilamentG,
         printabilityScore: scoreDetail.score,
         scoreDetail
     };
@@ -1010,16 +1037,32 @@ export function sliceMeshLocal(triMesh, opts = {}) {
         };
     }
 
-    // Estimate filament mass (PLA 1.26 g/cm^3) and print time
+    // Single-source-of-truth P1S print-time, support%, and score via calibrated analyzePrintability
+    const unified = analyzePrintability({ vertices, triangles }, {
+        overhangAngleDeg,
+        criticalAngleDeg: 60,
+        layerHeightMm: effectiveLayerH,
+        wallLoops,
+        infillPct,
+        brim: opts.brim ?? 'auto',
+        supportType,
+        wallThicknessMm: opts.wallThicknessMm
+    });
+
+    // Estimate filament mass (PLA 1.26 g/cm^3) consistent with unified support ratio
     const lineAreaMm2 = P1S_SPEC.extrusionWidthMm * effectiveLayerH;
-    const modelVolMm3 = (totalWallLenMm * wallLoops + totalInfillLenMm) * lineAreaMm2;
-    const supportVolMm3 = totalSupportLenMm * lineAreaMm2 * 1.4;
+    const modelVolMm3 = Math.max(
+        (totalWallLenMm * wallLoops + totalInfillLenMm) * lineAreaMm2,
+        Math.min(unified.volumeMm3, unified.totalSurfaceAreaMm2 * wallLoops * P1S_SPEC.extrusionWidthMm)
+    );
     const plaDensityGPerMm3 = 1.26 / 1000;
     const modelFilamentG = round2(modelVolMm3 * plaDensityGPerMm3);
-    const supportFilamentG = round2(supportVolMm3 * plaDensityGPerMm3);
+    const supportPct = unified.estimatedSupportRatioPct;
+    const supportFilamentG = supportType === 'none' || supportPct <= 0
+        ? 0
+        : round2(modelFilamentG * (supportPct / Math.max(1, 100 - supportPct)));
     const totalFilamentG = round2(modelFilamentG + supportFilamentG);
-    const supportPct = totalFilamentG > 0 ? round2((supportFilamentG / totalFilamentG) * 100) : 0;
-    const estTimeMin = round1((totalWallLenMm * wallLoops + totalInfillLenMm + totalSupportLenMm) / (95 * 60) + layerCount * 0.04);
+    const estTimeMin = unified.estimatedPrintTimeMin;
 
     return {
         ok: true,
@@ -1037,6 +1080,9 @@ export function sliceMeshLocal(triMesh, opts = {}) {
             supportPct,
             estimatedTimeMin: estTimeMin,
             estimatedTimeStr: formatDurationMin(estTimeMin),
+            overhangAreaPct: unified.overhangAreaPct,
+            criticalOverhangPct: unified.criticalOverhangPct,
+            printabilityScore: unified.printabilityScore,
             overhangLayerCount,
             supportColumnCount: supportList.length,
             bboxMm
@@ -1515,6 +1561,42 @@ export function scorePrintCandidate(metrics = {}) {
     if (thinWallWarning) notes.push(`Thin wall < ${P1S_SPEC.minWallMm} mm minimum`);
 
     let rawScore = bedFitPts + supportPts + overhangPts + bedContactPts + printTimePts + wallSafetyPts;
+
+    // Optional optimization goal preset weighting (balanced | least_support | target_time | target_weight)
+    const optPreset = String(metrics.optPreset || 'balanced').toLowerCase();
+    const targetTimeMin = Number(metrics.targetTimeMin);
+    const targetWeightG = Number(metrics.targetWeightG);
+    const totalFilamentG = Number.isFinite(metrics.totalFilamentG)
+        ? metrics.totalFilamentG
+        : (Number.isFinite(metrics.estimatedFilamentG) ? metrics.estimatedFilamentG : null);
+
+    if (optPreset === 'least_support') {
+        // Emphasize minimal support ratio and clean overhang geometry
+        const suppBonus = clamp((25 - supportPct) * 0.45, -12, 12);
+        const zeroBonus = supportPct <= 0.1 && criticalPct <= 6 ? 6 : 0;
+        rawScore += suppBonus + zeroBonus;
+        if (supportPct > 15) notes.push(`High support for Least Support goal (${round1(supportPct)}%)`);
+    } else if (optPreset === 'target_time' && Number.isFinite(targetTimeMin) && targetTimeMin > 0) {
+        if (printTimeMin <= targetTimeMin) {
+            // Reward meeting target time (favoring fuller size close to budget without exceeding)
+            const util = clamp(printTimeMin / targetTimeMin, 0.3, 1.0);
+            rawScore += 10 * util;
+        } else {
+            const overRatio = (printTimeMin - targetTimeMin) / targetTimeMin;
+            rawScore -= Math.min(35, 12 + overRatio * 38);
+            notes.push(`Exceeds target time (${Math.round(printTimeMin)}m > ${Math.round(targetTimeMin)}m)`);
+        }
+    } else if (optPreset === 'target_weight' && Number.isFinite(targetWeightG) && targetWeightG > 0 && totalFilamentG !== null) {
+        if (totalFilamentG <= targetWeightG) {
+            const util = clamp(totalFilamentG / targetWeightG, 0.3, 1.0);
+            rawScore += 10 * util;
+        } else {
+            const overRatio = (totalFilamentG - targetWeightG) / targetWeightG;
+            rawScore -= Math.min(35, 12 + overRatio * 38);
+            notes.push(`Exceeds target weight (${round1(totalFilamentG)}g > ${round1(targetWeightG)}g)`);
+        }
+    }
+
     if (!fitsBed) rawScore = Math.min(rawScore, 15);
     const score = round1(clamp(rawScore, 0, 100));
 
@@ -1647,10 +1729,19 @@ export function generateOptimizationCandidates(meshSnapshot, dimParams = {}, bas
         }
     }
 
+    const optPreset = String(baseOpts.optPreset || 'balanced').toLowerCase();
+    const targetTimeMin = Number.isFinite(Number(baseOpts.targetTimeMin)) && Number(baseOpts.targetTimeMin) > 0
+        ? clamp(Number(baseOpts.targetTimeMin), 30, 1440)
+        : 360;
+    const targetWeightG = Number.isFinite(Number(baseOpts.targetWeightG)) && Number(baseOpts.targetWeightG) > 0
+        ? clamp(Number(baseOpts.targetWeightG), 15, 1500)
+        : 150;
+
     const candidates = [];
-    const evalCandidate = (id, label, rot, slicerOpts, isBaseline = false) => {
+    const evalCandidate = (id, label, rot, slicerOpts, isBaseline = false, extraOpts = {}) => {
+        const candFit = extraOpts.fitOpts ? { ...baseFit, ...extraOpts.fitOpts } : baseFit;
         const rescaled = rescaleGeometryForP1S(meshSnapshot, dimParams, {
-            ...baseFit,
+            ...candFit,
             rotXDeg: rot.x,
             rotYDeg: rot.y,
             rotZDeg: rot.z
@@ -1660,20 +1751,18 @@ export function generateOptimizationCandidates(meshSnapshot, dimParams = {}, bas
             criticalAngleDeg: 60,
             layerHeightMm: slicerOpts.layerHeightMm,
             wallLoops: slicerOpts.wallLoops,
+            infillPct: slicerOpts.infillPct,
             wallThicknessMm: rescaled.rescaledParams.wallThicknessMm,
             brim: slicerOpts.brim,
-            supportType: slicerOpts.support
+            supportType: slicerOpts.support,
+            optPreset,
+            targetTimeMin,
+            targetWeightG
         });
 
-        // Adjust support proxy slightly for tree vs normal vs none
-        let adjSupportPct = analysis.estimatedSupportRatioPct;
-        if (slicerOpts.support === 'none') adjSupportPct = 0;
-        else if (slicerOpts.support === 'normal') adjSupportPct = round2(adjSupportPct * 1.18);
-        else if (slicerOpts.support === 'tree') adjSupportPct = round2(adjSupportPct * 0.92);
-
-        // Layer height affects print time inversely
-        const timeScale = 0.20 / slicerOpts.layerHeightMm;
-        const estTimeMin = round1(analysis.estimatedPrintTimeMin * timeScale);
+        // analyzePrintability already incorporates layerHeightMm, wallLoops, infillPct, supportType & optPreset
+        const adjSupportPct = analysis.estimatedSupportRatioPct;
+        const estTimeMin = analysis.estimatedPrintTimeMin;
 
         const scoreDetail = scorePrintCandidate({
             fitsBed: rescaled.rescaledParams.fitsBed,
@@ -1683,16 +1772,30 @@ export function generateOptimizationCandidates(meshSnapshot, dimParams = {}, bas
             bedContactAreaMm2: analysis.bedContactAreaMm2,
             footprintAreaMm2: Math.max(1, rescaled.rescaledParams.bboxMm.size[0] * rescaled.rescaledParams.bboxMm.size[1]),
             printTimeMin: estTimeMin,
+            totalFilamentG: analysis.estimatedFilamentG,
             thinWallWarning: rescaled.rescaledParams.thinWallWarning,
             wallLoops: slicerOpts.wallLoops,
             brim: slicerOpts.brim,
-            supportType: slicerOpts.support
+            supportType: slicerOpts.support,
+            optPreset,
+            targetTimeMin,
+            targetWeightG
         });
 
         return {
             id,
             label,
             isBaseline,
+            candidateGroup: extraOpts.candidateGroup || 'standard',
+            targetTimeMin: extraOpts.targetTimeMin || null,
+            targetWeightG: extraOpts.targetWeightG || null,
+            optPreset,
+            fitOpts: {
+                fitMode: candFit.fitMode,
+                targetZMm: candFit.targetZMm,
+                customScale: candFit.customScale,
+                marginMm: candFit.marginMm
+            },
             fitsBed: rescaled.rescaledParams.fitsBed,
             overflowMm: rescaled.rescaledParams.overflowMm,
             orientationDeg: { x: rot.x, y: rot.y, z: rot.z },
@@ -1704,6 +1807,7 @@ export function generateOptimizationCandidates(meshSnapshot, dimParams = {}, bas
                 bedContactAreaMm2: analysis.bedContactAreaMm2,
                 estimatedSupportRatioPct: adjSupportPct,
                 estimatedPrintTimeMin: estTimeMin,
+                estimatedFilamentG: analysis.estimatedFilamentG,
                 volumeCm3: analysis.volumeCm3,
                 fitsBed: rescaled.rescaledParams.fitsBed,
                 overflowMm: rescaled.rescaledParams.overflowMm,
@@ -1779,13 +1883,123 @@ export function generateOptimizationCandidates(meshSnapshot, dimParams = {}, bas
         }
     }
 
-    // Strictly rank bed-fitting candidates ahead of out-of-bed candidates; best MUST fit bed
+    // 4. Generate 6 goal-targeted Bambu Lab P1S recipes scaled dynamically for Target Time / Target Weight / Least Support
+    const timeRatio = clamp(Math.pow(targetTimeMin / 360, 0.42), 0.55, 1.45);
+    const weightRatio = clamp(Math.pow(targetWeightG / 145, 0.38), 0.55, 1.45);
+    const goalScale = optPreset === 'target_weight' ? weightRatio : (optPreset === 'least_support' ? 1.0 : timeRatio);
+    const scaleZ = (baseZ) => Math.round(clamp(baseZ * goalScale, 44, 240));
+    const goalTag = optPreset === 'target_weight'
+        ? `<${Math.round(targetWeightG)}g`
+        : (optPreset === 'least_support' ? 'Low-Supp' : `<${round1(targetTimeMin / 60)}h`);
+
+    const under6hrSpecs = [
+        {
+            id: 'u6_upright_148_tree25',
+            label: `Upright ${scaleZ(148)}mm · 0.24mm · Tree 25° (${goalTag})`,
+            rot: { x: 0, y: 0, z: 0 },
+            fitOpts: { fitMode: 'target-z', targetZMm: scaleZ(148), marginMm: baseFit.marginMm },
+            slicer: { support: 'tree', supportAngle: 25, layerHeightMm: 0.24, wallLoops: 2, infillPct: 10, brim: 'auto' }
+        },
+        {
+            id: 'u6_upright_144_tree30',
+            label: `Upright ${scaleZ(144)}mm · 0.24mm · Tree 30° (${goalTag})`,
+            rot: { x: 0, y: 0, z: 0 },
+            fitOpts: { fitMode: 'target-z', targetZMm: scaleZ(144), marginMm: baseFit.marginMm },
+            slicer: { support: 'tree', supportAngle: 30, layerHeightMm: 0.24, wallLoops: 2, infillPct: 10, brim: 'auto' }
+        },
+        {
+            id: 'u6_upright_136_020_tree30',
+            label: `Upright ${scaleZ(136)}mm · 0.20mm · Tree 30° (${goalTag})`,
+            rot: { x: 0, y: 0, z: 0 },
+            fitOpts: { fitMode: 'target-z', targetZMm: scaleZ(136), marginMm: baseFit.marginMm },
+            slicer: { support: 'tree', supportAngle: 30, layerHeightMm: 0.20, wallLoops: 2, infillPct: 10, brim: 'auto' }
+        },
+        {
+            id: 'u6_horiz_82z_tree30',
+            label: `Horiz +90°Y (${scaleZ(82)}mm Z) · 0.24mm · Tree 30° (${goalTag})`,
+            rot: { x: 0, y: 90, z: 0 },
+            fitOpts: { fitMode: 'target-z', targetZMm: scaleZ(82), marginMm: baseFit.marginMm },
+            slicer: { support: 'tree', supportAngle: 30, layerHeightMm: 0.24, wallLoops: 2, infillPct: 10, brim: 'auto' }
+        },
+        {
+            id: 'u6_horiz_96z_nosup',
+            label: `Horiz +90°Y (${scaleZ(96)}mm Z) · 0.24mm · No Support (${goalTag})`,
+            rot: { x: 0, y: 90, z: 0 },
+            fitOpts: { fitMode: 'target-z', targetZMm: scaleZ(96), marginMm: baseFit.marginMm },
+            slicer: { support: 'none', supportAngle: 35, layerHeightMm: 0.24, wallLoops: 2, infillPct: 10, brim: 'outer' }
+        },
+        {
+            id: 'u6_horiz_76z_020_tree35',
+            label: `Horiz +90°Y (${scaleZ(76)}mm Z) · 0.20mm · Tree 35° (${goalTag})`,
+            rot: { x: 0, y: 90, z: 0 },
+            fitOpts: { fitMode: 'target-z', targetZMm: scaleZ(76), marginMm: baseFit.marginMm },
+            slicer: { support: 'tree', supportAngle: 35, layerHeightMm: 0.20, wallLoops: 2, infillPct: 10, brim: 'auto' }
+        }
+    ];
+
+    const anyStandardFits = candidates.some(c => c.fitsBed);
+    const includeUnder6hr = baseOpts.includeUnder6hr !== false && (anyStandardFits || baseOpts.forceUnder6hr === true);
+    const under6hrCandidates = [];
+    if (includeUnder6hr) {
+        for (const spec of under6hrSpecs) {
+            const c = evalCandidate(spec.id, spec.label, spec.rot, spec.slicer, false, {
+                candidateGroup: 'under6hr',
+                targetTimeMin: 360,
+                fitOpts: spec.fitOpts
+            });
+            under6hrCandidates.push(c);
+        }
+    }
+
+    // Strictly rank bed-fitting standard candidates ahead of out-of-bed candidates
     candidates.sort((a, b) => (b.fitsBed ? 1 : 0) - (a.fitsBed ? 1 : 0) || b.score - a.score);
-    const bestFitting = candidates.find(c => c.fitsBed) || null;
+    under6hrCandidates.sort((a, b) => (b.fitsBed ? 1 : 0) - (a.fitsBed ? 1 : 0) || b.score - a.score);
+
+    const standardTop8 = candidates.slice(0, 8);
+    const allCandidates = includeUnder6hr
+        ? [...candidates, ...under6hrCandidates].sort((a, b) => (b.fitsBed ? 1 : 0) - (a.fitsBed ? 1 : 0) || b.score - a.score)
+        : candidates;
+    const bestFitting = allCandidates.find(c => c.fitsBed) || null;
+
+    const candidateGroups = [
+        {
+            id: 'standard',
+            title: 'Standard Printability',
+            count: standardTop8.length,
+            candidates: standardTop8
+        }
+    ];
+    if (includeUnder6hr) {
+        candidateGroups.push({
+            id: 'under6hr',
+            title: '< 6 hr Target Print',
+            targetTimeMin: 360,
+            count: under6hrCandidates.length,
+            candidates: under6hrCandidates
+        });
+    }
 
     return {
         baseline,
         best: bestFitting,
-        candidates
+        candidates: allCandidates,
+        standardCandidates: standardTop8,
+        under6hrCandidates,
+        candidateGroups
+    };
+}
+
+/**
+ * Convenience helper returning only the 6 targeted < 6 hr P1S print candidates.
+ */
+export function generateUnder6HrCandidates(meshSnapshot, dimParams = {}, baseOpts = {}) {
+    const plan = generateOptimizationCandidates(meshSnapshot, dimParams, {
+        ...baseOpts,
+        includeUnder6hr: true
+    });
+    return {
+        targetTimeMin: 360,
+        best: plan.under6hrCandidates.find(c => c.fitsBed) || null,
+        candidates: plan.under6hrCandidates
     };
 }

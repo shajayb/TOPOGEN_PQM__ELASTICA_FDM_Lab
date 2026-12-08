@@ -25,11 +25,13 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const FOUNDRY_ROOT = path.resolve(__dirname, '..');
+const REPO_ROOT = path.resolve(FOUNDRY_ROOT, '..');
 
 const CACHE_ROOT = path.join(FOUNDRY_ROOT, 'runs', '_3dp_cache');
 const PROFILES_CACHE_DIR = path.join(CACHE_ROOT, 'profiles');
 const JOBS_CACHE_DIR = path.join(CACHE_ROOT, 'jobs');
-const BUNDLED_BAMBU_DIR = path.join(FOUNDRY_ROOT, 'runs', 'p1s_batwing_opt', 'tools', 'bambu');
+const BUNDLED_BAMBU_DIR = path.join(REPO_ROOT, 'tools', 'bambu');
+const LEGACY_BAMBU_DIR = path.join(FOUNDRY_ROOT, 'runs', 'p1s_batwing_opt', 'tools', 'bambu');
 
 const DEFAULT_SLICE_TIMEOUT_MS = 180000;
 const PROGRESS_TTL_MS = 10 * 60 * 1000;
@@ -257,6 +259,7 @@ export function discoverBambuStudioExe() {
 
   candidates.push(
     path.join(BUNDLED_BAMBU_DIR, 'bambu-studio.exe'),
+    path.join(LEGACY_BAMBU_DIR, 'bambu-studio.exe'),
     'C:\\Program Files\\Bambu Studio\\bambu-studio.exe',
     'C:\\Program Files (x86)\\Bambu Studio\\bambu-studio.exe'
   );
@@ -302,7 +305,10 @@ function resolveBblProfilesSourceDir(exePath) {
   if (exePath) {
     roots.push(path.join(path.dirname(exePath), 'resources', 'profiles', 'BBL'));
   }
-  roots.push(path.join(BUNDLED_BAMBU_DIR, 'resources', 'profiles', 'BBL'));
+  roots.push(
+    path.join(BUNDLED_BAMBU_DIR, 'resources', 'profiles', 'BBL'),
+    path.join(LEGACY_BAMBU_DIR, 'resources', 'profiles', 'BBL')
+  );
 
   for (const dir of roots) {
     if (
@@ -829,10 +835,14 @@ export async function sliceWithBambuCLI({ meshSnapshot, dimParams = {}, options 
     bedContactAreaMm2: analysis.bedContactAreaMm2,
     footprintAreaMm2: Math.max(1, rescaledParams.bboxMm.size[0] * rescaledParams.bboxMm.size[1]),
     printTimeMin: printTimeMin > 0 ? printTimeMin : analysis.estimatedPrintTimeMin,
+    totalFilamentG: totalFilamentG > 0 ? totalFilamentG : analysis.estimatedFilamentG,
     thinWallWarning: rescaledParams.thinWallWarning,
     wallLoops,
     brim,
     supportType: supportMode,
+    optPreset: options.optPreset,
+    targetTimeMin: options.targetTimeMin,
+    targetWeightG: options.targetWeightG,
   });
 
   const metrics = {
@@ -1001,12 +1011,28 @@ export async function optimizeWithBambuCLI({ meshSnapshot, dimParams = {}, optio
     seenOrientSupport.add(`${r.x},${r.y},${r.z}|${fittingBaseline.slicerOpts.support}`);
   }
 
-  // First pass: pick highest-ranked bed-fitting candidates with distinct (orientation, support)
+  // First pass: pick highest-ranked bed-fitting candidates with distinct (candidateGroup, orientation, support)
+  // so both 'standard' and 'under6hr' sets get real Bambu Studio CLI validation.
+  for (const groupName of ['standard', 'under6hr']) {
+    for (const cand of fittingCandidates) {
+      if (toValidate.length >= maxValidate) break;
+      if ((cand.candidateGroup || 'standard') !== groupName) continue;
+      if (pickedIds.has(cand.id)) continue;
+      const r = cand.orientationDeg;
+      const key = `${groupName}|${r.x},${r.y},${r.z}|${cand.slicerOpts.support}`;
+      if (!seenOrientSupport.has(key)) {
+        seenOrientSupport.add(key);
+        pickedIds.add(cand.id);
+        toValidate.push(cand);
+        break; // guarantee at least 1 diverse pick from each group first
+      }
+    }
+  }
   for (const cand of fittingCandidates) {
     if (toValidate.length >= maxValidate) break;
     if (pickedIds.has(cand.id)) continue;
     const r = cand.orientationDeg;
-    const key = `${r.x},${r.y},${r.z}|${cand.slicerOpts.support}`;
+    const key = `${cand.candidateGroup || 'standard'}|${r.x},${r.y},${r.z}|${cand.slicerOpts.support}`;
     if (!seenOrientSupport.has(key)) {
       seenOrientSupport.add(key);
       pickedIds.add(cand.id);
@@ -1049,14 +1075,15 @@ export async function optimizeWithBambuCLI({ meshSnapshot, dimParams = {}, optio
         candidateTotal: totalToValidate,
       });
 
+      const cFit = cand.fitOpts || {};
       const sliceRes = await sliceWithBambuCLI({
         meshSnapshot,
         dimParams,
         options: {
-          fitMode: options.fitMode || 'fit-bed',
-          targetZMm: options.targetZMm,
-          customScale: options.customScale,
-          marginMm: options.marginMm,
+          fitMode: cFit.fitMode || options.fitMode || 'fit-bed',
+          targetZMm: cFit.targetZMm !== undefined ? cFit.targetZMm : options.targetZMm,
+          customScale: cFit.customScale !== undefined ? cFit.customScale : options.customScale,
+          marginMm: cFit.marginMm !== undefined ? cFit.marginMm : options.marginMm,
           rotXDeg: cand.orientationDeg.x,
           rotYDeg: cand.orientationDeg.y,
           rotZDeg: cand.orientationDeg.z,
@@ -1066,6 +1093,9 @@ export async function optimizeWithBambuCLI({ meshSnapshot, dimParams = {}, optio
           wallLoops: cand.slicerOpts.wallLoops,
           infillPct: cand.slicerOpts.infillPct,
           brim: cand.slicerOpts.brim,
+          optPreset: options.optPreset,
+          targetTimeMin: options.targetTimeMin,
+          targetWeightG: options.targetWeightG,
           skipGcodeLayers: true, // Keep memory low during sweep; load full layers for winner
           timeoutMs: options.timeoutMs,
           _suppressProgress: true,
@@ -1087,6 +1117,9 @@ export async function optimizeWithBambuCLI({ meshSnapshot, dimParams = {}, optio
           id: cand.id,
           label: cand.label,
           isBaseline: cand.isBaseline,
+          candidateGroup: cand.candidateGroup || 'standard',
+          targetTimeMin: cand.targetTimeMin || null,
+          fitOpts: cand.fitOpts || null,
           validated: Boolean(sliceRes.validated),
           orientationDeg: cand.orientationDeg,
           support: cand.slicerOpts.support,
@@ -1113,6 +1146,9 @@ export async function optimizeWithBambuCLI({ meshSnapshot, dimParams = {}, optio
         id: cand.id,
         label: cand.label,
         isBaseline: cand.isBaseline,
+        candidateGroup: cand.candidateGroup || 'standard',
+        targetTimeMin: cand.targetTimeMin || null,
+        fitOpts: cand.fitOpts || null,
         validated: true,
         jobId: vRes.jobId,
         orientationDeg: cand.orientationDeg,
@@ -1132,6 +1168,9 @@ export async function optimizeWithBambuCLI({ meshSnapshot, dimParams = {}, optio
       id: cand.id,
       label: cand.label,
       isBaseline: cand.isBaseline,
+      candidateGroup: cand.candidateGroup || 'standard',
+      targetTimeMin: cand.targetTimeMin || null,
+      fitOpts: cand.fitOpts || null,
       validated: false,
       orientationDeg: cand.orientationDeg,
       slicerOpts: cand.slicerOpts,

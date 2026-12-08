@@ -21,6 +21,12 @@ import { LineGeometry } from 'three/addons/lines/LineGeometry.js';
 import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js';
 import { appState, actions, PALETTE, $ } from '../state/workbench_state.js';
 import { getBookmarkById } from './camera_bookmarks.js';
+import {
+    createPhotoStudio,
+    createPhotoMaterial,
+    fitPhotoShadowCamera,
+    applyPhotoStudioState
+} from './photo_studio.js';
 
 export const viewport = {
     container: null,
@@ -1183,6 +1189,9 @@ export function updateBoundingBox3D() {
 }
 
 export function setArctic(on) {
+    if (on && appState.photoOn) {
+        setPhotoMode(false);
+    }
     appState.arcticOn = !!on;
     appState.meshPool.forEach(m => {
         if (!m.mesh) return;
@@ -1231,7 +1240,129 @@ export function setArctic(on) {
         btnArctic.textContent = appState.arcticOn ? 'Arctic ✓' : 'Arctic';
         btnArctic.classList.toggle('seg-on', appState.arcticOn);
     }
+    if (typeof actions.refresh3dpDisplay === 'function') actions.refresh3dpDisplay();
     requestRender();
+}
+
+export function setPhotoMode(on, opts = {}) {
+    const nextOn = Boolean(on);
+    if (opts.preset || opts.material) {
+        appState.photoMaterial = String(opts.preset || opts.material);
+    }
+    if (opts.colorHex || opts.color) {
+        appState.photoColor = String(opts.colorHex || opts.color);
+    }
+    if (opts.layerLines !== undefined) {
+        appState.photoLayerLines = Boolean(opts.layerLines);
+    }
+
+    if (nextOn && appState.arcticOn) {
+        appState.arcticOn = false;
+        const btnArctic = $('btn-arctic');
+        if (btnArctic) {
+            btnArctic.textContent = 'Arctic';
+            btnArctic.classList.remove('seg-on');
+        }
+    }
+
+    appState.photoOn = nextOn;
+    const studio = createPhotoStudio(viewport);
+
+    if (sharedMaterials._photoActive) {
+        sharedMaterials._photoActive.dispose();
+        sharedMaterials._photoActive = null;
+    }
+
+    const photoMat = nextOn
+        ? createPhotoMaterial({
+            preset: appState.photoMaterial || 'matte_pla',
+            colorHex: appState.photoColor || '#e8e4dc',
+            layerHeightMm: 0.20,
+            showLayerLines: appState.photoLayerLines !== false,
+            wireframe: Boolean(appState.wireframeOn),
+            sceneUnitsPerMm: 0.001
+        })
+        : null;
+    sharedMaterials._photoActive = photoMat;
+
+    const is3dp = appState.activeTabId === 'tab-3dp';
+    const shadowBox = is3dp
+        ? new THREE.Box3(new THREE.Vector3(-1.45, 0, -1.45), new THREE.Vector3(1.45, 2.75, 1.45))
+        : modelBoxToWorld(appState.modelBox);
+
+    applyPhotoStudioState(studio, viewport, nextOn, {
+        exposure: 1.08,
+        showShadowCatcher: !is3dp,
+        shadowCatcherY: 0,
+        shadowBox
+    });
+    if (nextOn && shadowBox && !shadowBox.isEmpty()) {
+        fitPhotoShadowCamera(studio, shadowBox);
+    }
+
+    const applyToMesh = (m, fallbackMat) => {
+        if (!m || !m.isMesh) return;
+        m.castShadow = nextOn;
+        m.receiveShadow = nextOn;
+        if (nextOn) {
+            m.material = photoMat;
+        } else {
+            m.material = appState.arcticOn ? sharedMaterials.arctic : (m.userData?.baseMaterial || fallbackMat);
+        }
+    };
+
+    appState.meshPool.forEach(m => {
+        if (!m.mesh) return;
+        applyToMesh(m.mesh, m.isUserImported ? sharedMaterials.userImportedMesh : sharedMaterials.surface);
+    });
+    const toggleGroupWire = (grp) => {
+        if (!grp) return;
+        grp.children.forEach(c => {
+            if (c.isLineSegments && (c.material === sharedMaterials.quadWire || c.material === sharedMaterials.tubeWire)) {
+                c.visible = !nextOn;
+            }
+        });
+    };
+    viewport.meshGroup?.children.forEach(m => applyToMesh(m, sharedMaterials.surface));
+    toggleGroupWire(viewport.meshGroup);
+    viewport.tilePreviewGroup?.children.forEach(m => {
+        if (m.isMesh && m.userData?.arcticTarget) applyToMesh(m, sharedMaterials.surface);
+    });
+    viewport.tubeGroup?.children.forEach(m => {
+        if (m.isMesh && m.userData?.isTubeSurface) applyToMesh(m, sharedMaterials.tubeVertexColored);
+    });
+    toggleGroupWire(viewport.tubeGroup);
+    viewport.unroll3DGroup?.children.forEach(m => {
+        if (m.isMesh && m.userData?.baseMaterial) applyToMesh(m, m.userData.baseMaterial);
+    });
+    viewport.elasticaGroup?.children.forEach(m => {
+        if (m.isMesh && m.userData?.baseMaterial) applyToMesh(m, m.userData.baseMaterial);
+    });
+    viewport.elasticaUnroll3DGroup?.children.forEach(m => {
+        if (m.isMesh && m.userData?.baseMaterial) applyToMesh(m, m.userData.baseMaterial);
+    });
+
+    const btnPhoto = $('btn-photo');
+    if (btnPhoto) {
+        btnPhoto.textContent = nextOn ? 'Photo ✓' : 'Photo';
+        btnPhoto.classList.toggle('seg-on', nextOn);
+    }
+    const panel = $('photo-studio-controls');
+    if (panel) panel.classList.toggle('hidden', !nextOn);
+    document.querySelectorAll('.photo-mat-btn').forEach(b => {
+        b.classList.toggle('seg-on', b.dataset.photoMat === appState.photoMaterial);
+    });
+    document.querySelectorAll('.photo-swatch').forEach(b => {
+        b.classList.toggle('is-active', String(b.dataset.photoColor || '').toLowerCase() === String(appState.photoColor || '').toLowerCase());
+    });
+    const chkLL = $('chk-photo-layer-lines');
+    if (chkLL) chkLL.checked = appState.photoLayerLines !== false;
+
+    if (typeof actions.refresh3dpDisplay === 'function') {
+        actions.refresh3dpDisplay();
+    }
+    requestRender(15);
+    return appState.photoOn;
 }
 
 // --- Curve Pool & Gizmo Helpers ---

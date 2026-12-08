@@ -420,7 +420,22 @@ test('11. parseBambuGcode feature-priority budgeting preserves 100% of outer_wal
     }
 });
 
-test('12. Strict Generator/Verifier air-gap check on core/print3dp.mjs', () => {
+test('12. Standard (8) + <6hr Target (6) candidate groups structure', () => {
+    const cube = makeBoxQuadSnapshot(1, 1, 2);
+    const plan = generateOptimizationCandidates(cube, { voxelSize: 1.0, outerR: 0.073 }, { fitMode: 'fit-bed', marginMm: 8 });
+    assert(Array.isArray(plan.candidateGroups) && plan.candidateGroups.length === 2, `Expected 2 candidateGroups, got ${plan.candidateGroups?.length}`);
+    const stdG = plan.candidateGroups.find(g => g.id === 'standard');
+    const u6G = plan.candidateGroups.find(g => g.id === 'under6hr');
+    assert(stdG && stdG.candidates.length >= 4 && stdG.candidates.length <= 8, `Expected standard group (<=8), got ${stdG?.candidates?.length}`);
+    assert(u6G && u6G.candidates.length === 6, `Expected 6 <6hr candidates, got ${u6G?.candidates?.length}`);
+    for (const c of u6G.candidates) {
+        assert(c.candidateGroup === 'under6hr', `Expected candidateGroup='under6hr', got ${c.candidateGroup}`);
+        assert(c.fitsBed === true, `Expected <6hr candidate ${c.id} to fit bed`);
+        assert(Number.isFinite(c.fitOpts?.targetZMm) && c.fitOpts.targetZMm > 0, `Expected positive fitOpts.targetZMm on ${c.id}`);
+    }
+});
+
+test('13. Strict Generator/Verifier air-gap check on core/print3dp.mjs', () => {
     const src = fs.readFileSync(path.join(__dirname, 'print3dp.mjs'), 'utf8');
     const forbiddenDir = 'veri' + 'fier';
     const reStatic = new RegExp(`from\\s+['"][^'"]*${forbiddenDir}`, 'i');
